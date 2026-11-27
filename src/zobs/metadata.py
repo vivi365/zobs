@@ -72,12 +72,49 @@ def _norm_title(s: str) -> str:
     return _WS.sub(" ", _PUNCT.sub(" ", (s or "").lower())).strip()
 
 
+_ET_AL_TAIL = re.compile(r"[,;]?\s*\bet\b\.?\s*\bal\b\.?", re.IGNORECASE)
+
+
+def _clean_name(value) -> str:
+    return _ET_AL_TAIL.sub("", str(value or "")).strip(" ,;")
+
+
+def _split_comma(name: str) -> tuple[str, str] | None:
+    if "," not in name:
+        return None
+    family, _, given = name.partition(",")
+    return given.strip(), family.strip()
+
+
+def creator_name(c: dict) -> tuple[str, str]:
+    """
+    ``(given, family)`` of a Zotero creator, in either creator mode.
+
+    Two-field creators use firstName/lastName; single-field ones keep the
+    whole name in ``name`` ("Yang Xiao" or "Xiao, Yang"). An importer's
+    trailing "et al." is dropped, so a bare "et al." creator comes back as
+    ("", "").
+    """
+    first, last = _clean_name(c.get("firstName")), _clean_name(c.get("lastName"))
+    if first or last:
+        if not first and (split := _split_comma(last)):
+            return split  # "Xiao, Yang" crammed into lastName
+        return first, last
+    name = _clean_name(c.get("name"))
+    if split := _split_comma(name):
+        return split
+    given, _, family = name.rpartition(" ")
+    return given, family
+
+
 def item_authors(data: dict) -> list[tuple[str, str]]:
     out = []
     for c in data.get("creators", []):
         if c.get("creatorType") != "author":
             continue
-        out.append((c.get("firstName", ""), c.get("lastName", "")))
+        given, family = creator_name(c)
+        if given or family:
+            out.append((given, family))
     return out
 
 
@@ -396,19 +433,35 @@ def datacite_by_doi(doi: str, cache: ResponseCache) -> Metadata | None:
     return _from_datacite(attrs) if attrs else None
 
 
-def arxiv_by_id(arxiv_id: str, cache: ResponseCache) -> Metadata | None:
-    url = f"http://export.arxiv.org/api/query?id_list={_q(arxiv_id)}&max_results=1"
+def _is_arxiv_error(entry: ET.Element) -> bool:
+    """
+    arXiv reports a bad query as HTTP 200 with an ordinary-looking entry:
+    id http://arxiv.org/api/errors#..., title "Error", author "arXiv api core".
+    """
+    el = entry.find(f"{_ATOM}id")
+    return el is not None and "/api/errors" in (el.text or "")
+
+
+def _arxiv_entries(url: str, cache: ResponseCache) -> list[ET.Element]:
     body = cache.fetch_text(url, accept="application/atom+xml")
     if not body:
-        return None
+        return []
     try:
         root = ET.fromstring(body)
     except ET.ParseError:
-        return None
-    entry = root.find(f"{_ATOM}entry")
-    if entry is None or entry.find(f"{_ATOM}title") is None:
-        return None
-    return _from_arxiv(entry)
+        cache.drop(url)
+        return []
+    entries = root.findall(f"{_ATOM}entry")
+    if any(_is_arxiv_error(e) for e in entries):
+        cache.drop(url)  # an error is not a bibliographic record; don't keep it
+        return []
+    return [e for e in entries if e.find(f"{_ATOM}title") is not None]
+
+
+def arxiv_by_id(arxiv_id: str, cache: ResponseCache) -> Metadata | None:
+    url = f"http://export.arxiv.org/api/query?id_list={_q(arxiv_id)}&max_results=1"
+    entries = _arxiv_entries(url, cache)
+    return _from_arxiv(entries[0]) if entries else None
 
 
 def arxiv_search(title: str, cache: ResponseCache) -> list[Metadata]:
@@ -416,18 +469,7 @@ def arxiv_search(title: str, cache: ResponseCache) -> list[Metadata]:
         "http://export.arxiv.org/api/query?"
         f"search_query=ti:{_q(chr(34) + title + chr(34))}&max_results=5"
     )
-    body = cache.fetch_text(url, accept="application/atom+xml")
-    if not body:
-        return []
-    try:
-        root = ET.fromstring(body)
-    except ET.ParseError:
-        return []
-    return [
-        _from_arxiv(e)
-        for e in root.findall(f"{_ATOM}entry")
-        if e.find(f"{_ATOM}title") is not None
-    ]
+    return [_from_arxiv(e) for e in _arxiv_entries(url, cache)]
 
 
 def dblp_search(title: str, cache: ResponseCache) -> list[Metadata]:

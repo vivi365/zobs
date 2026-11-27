@@ -4,6 +4,7 @@ import argparse
 
 from zobs import augment
 from zobs.metadata import Metadata, Resolution
+from zobs.sync import build_bib_entry
 
 
 def _args(**over):
@@ -18,6 +19,7 @@ def _args(**over):
         no_bib=False,
         overwrite=False,
         no_repair=False,
+        no_fix_authors=False,
         min_confidence=93.0,
         sources="crossref",
         refresh=False,
@@ -48,6 +50,26 @@ def test_malformed_detects_bad_year_and_pages() -> None:
     assert augment.malformed_fields({"date": "June"}) == ["date"]
     assert augment.malformed_fields({"date": "2020", "pages": "n. pag."}) == ["pages"]
     assert augment.malformed_fields({"date": "2020-06", "pages": "10-20"}) == []
+
+
+def test_malformed_detects_et_al_creator() -> None:
+    def creators(*names):
+        return {
+            "date": "2020",
+            "creators": [{"creatorType": "author", "lastName": n} for n in names],
+        }
+
+    assert augment.malformed_fields(creators("Xiao", "et al.")) == ["creators"]
+    assert augment.malformed_fields(creators("Xiao", "et al")) == ["creators"]
+    assert augment.malformed_fields(creators("Xiao")) == []
+    # a real surname that merely starts with "et al" letters is not truncation
+    assert augment.malformed_fields(creators("Etal")) == []
+    # editors are not authors
+    data = {
+        "date": "2020",
+        "creators": [{"creatorType": "editor", "lastName": "et al."}],
+    }
+    assert augment.malformed_fields(data) == []
 
 
 def test_preprint_with_arxiv_id_is_complete() -> None:
@@ -129,6 +151,112 @@ def test_plan_none_metadata_no_changes() -> None:
     plan = _plan(data, None)
     assert plan.changes == {}
     assert plan.still_missing  # unchanged, still incomplete
+
+
+# ── author repair ───────────────────────────────────────────────────────────
+
+_NINE = [
+    ("Yang", "Xiao"),
+    ("Bihuan", "Chen"),
+    ("Chendong", "Yu"),
+    ("Zhengzi", "Xu"),
+    ("Zimu", "Yuan"),
+    ("Feng", "Li"),
+    ("Binghong", "Liu"),
+    ("Yang", "Liu"),
+    ("Wei", "Huo"),
+]
+
+
+def _journal(creators, **over):
+    data = {
+        "itemType": "journalArticle",
+        "title": "MVP: Detecting Vulnerabilities using Patch-Enhanced Signatures",
+        "date": "2020",
+        "publicationTitle": "USENIX Security",
+        "pages": "1165-1182",
+        "creators": creators,
+    }
+    data.update(over)
+    return data
+
+
+def _author(last, first="", ctype="author"):
+    return {"creatorType": ctype, "firstName": first, "lastName": last}
+
+
+def test_truncated_author_list_is_extended() -> None:
+    data = _journal([_author("Xiao", "Yang")])
+    plan = _plan(data, Metadata(authors=_NINE))
+    old, new = plan.changes["creators"]
+    assert len(old) == 1
+    assert [c["lastName"] for c in new] == [f for _, f in _NINE]
+    assert new[0] == {"creatorType": "author", "firstName": "Yang", "lastName": "Xiao"}
+
+
+def test_low_tier_never_rewrites_authors() -> None:
+    data = _journal([_author("Xiao", "Yang")])
+    plan = _plan(data, Metadata(authors=_NINE), tier="low")
+    assert "creators" not in plan.changes
+
+
+def test_non_superset_authors_rejected() -> None:
+    # the resolved list is longer but drops a surname we already hold, so it
+    # is a different paper's author list
+    data = _journal([_author("Xiao", "Yang"), _author("Nobody", "A")])
+    plan = _plan(data, Metadata(authors=_NINE))
+    assert "creators" not in plan.changes
+
+
+def test_first_author_mismatch_rejected() -> None:
+    data = _journal([_author("Huo", "Wei")])
+    plan = _plan(data, Metadata(authors=_NINE))
+    assert "creators" not in plan.changes
+
+
+def test_shorter_or_equal_author_list_left_alone() -> None:
+    data = _journal([_author(f, g) for g, f in _NINE])
+    plan = _plan(data, Metadata(authors=_NINE[:3]))
+    assert "creators" not in plan.changes
+
+
+def test_editors_are_preserved_around_the_author_block() -> None:
+    data = _journal([_author("Xiao", "Yang"), _author("Ed", "E", ctype="editor")])
+    plan = _plan(data, Metadata(authors=_NINE))
+    _, new = plan.changes["creators"]
+    assert new[-1] == {"creatorType": "editor", "firstName": "E", "lastName": "Ed"}
+    assert [c["creatorType"] for c in new[:-1]] == ["author"] * 9
+
+
+def test_no_fix_authors_opts_out() -> None:
+    data = _journal([_author("Xiao", "Yang")])
+    plan = _plan(data, Metadata(authors=_NINE), no_fix_authors=True)
+    assert "creators" not in plan.changes
+
+
+def test_single_name_blob_is_brace_wrapped_in_bib() -> None:
+    data = _journal([_author("Xiao", "Yang")])
+    meta = Metadata(authors=[("Yang", "Xiao"), ("", "CERN")])
+    plan = _plan(data, meta)
+    entry = build_bib_entry(plan.applied_item, "ck")
+    assert "author  = {Xiao, Yang and {CERN}}" in entry
+
+
+def test_applied_item_carries_the_new_authors_into_the_bib() -> None:
+    data = _journal([_author("Xiao", "Yang")])
+    plan = _plan(data, Metadata(authors=_NINE))
+    entry = build_bib_entry(plan.applied_item, "mvp")
+    assert "Xiao, Yang and Chen, Bihuan" in entry
+    assert "Huo, Wei}" in entry
+    assert plan.still_missing == []
+
+
+def test_creators_rendered_readably_in_the_diff(capsys) -> None:
+    data = _journal([_author("Xiao", "Yang")])
+    plan = _plan(data, Metadata(authors=_NINE))
+    augment.show_plans([plan])
+    out = capsys.readouterr().out
+    assert "Xiao (1 author)  ->  Xiao, Chen, Yu +6 (9 authors)" in out
 
 
 # ── bib splice ──────────────────────────────────────────────────────────────
@@ -227,3 +355,134 @@ def test_has_write_access_assumes_yes_when_key_info_fails() -> None:
             raise RuntimeError("offline")
 
     assert augment._has_write_access(Broken(), "group", "987654")
+
+
+# ── review fixes ────────────────────────────────────────────────────────────
+
+
+def test_et_al_placeholder_is_repaired() -> None:
+    data = _journal([_author("Xiao", "Yang"), _author("et al.")])
+    assert "creators" in augment.malformed_fields(data)
+    plan = _plan(data, Metadata(authors=_NINE))
+    _, new = plan.changes["creators"]
+    assert [c["lastName"] for c in new] == [f for _, f in _NINE]
+
+
+def test_et_al_single_field_blob_is_repaired() -> None:
+    blob = {"creatorType": "author", "name": "Xiao, Yang, et al."}
+    data = _journal([blob])
+    plan = _plan(data, Metadata(authors=_NINE))
+    _, new = plan.changes["creators"]
+    assert len(new) == 9 and new[0]["lastName"] == "Xiao"
+
+
+def test_et_al_blob_still_needs_first_author_match() -> None:
+    data = _journal([{"creatorType": "author", "name": "Huo, Wei, et al."}])
+    plan = _plan(data, Metadata(authors=_NINE))
+    assert "creators" not in plan.changes
+
+
+def test_low_tier_is_labelled_in_the_diff(capsys) -> None:
+    data = _journal([_author("Xiao", "Yang")], pages="")
+    cand = augment.Candidate(
+        key="K",
+        citekey="ck",
+        item_type="journalArticle",
+        title="",
+        doi="",
+        missing=[],
+        malformed=[],
+        item={"key": "K", "data": data},
+    )
+    res = Resolution(Metadata(pages="1-9"), "low", "dblp 84")
+    augment.show_plans([augment.plan_changes(cand, res, _args())])
+    assert "[dblp 84, low confidence]" in capsys.readouterr().out
+
+
+def test_read_only_key_has_no_write_access() -> None:
+    class Zot:
+        def __init__(self, access):
+            self.access = access
+
+        def key_info(self):
+            return {"access": {"user": self.access}}
+
+    assert not augment._has_write_access(Zot({"library": True, "notes": True}))
+    assert augment._has_write_access(Zot({"library": True, "write": True}))
+
+
+def test_412_remerge_keeps_a_newly_added_editor() -> None:
+    data = _journal([_author("Xiao", "Yang")])
+    plan = _plan(data, Metadata(authors=_NINE))
+    editor = _author("Ed", "E", ctype="editor")
+    fresh_data = _journal([_author("Xiao", "Yang"), editor])
+    fresh = {"key": "K", "version": 2, "data": fresh_data}
+    merged = augment._remerge(fresh, plan)["data"]["creators"]
+    assert merged[-1] == editor and len(merged) == 10
+
+
+def test_412_remerge_leaves_concurrently_edited_authors_alone() -> None:
+    data = _journal([_author("Xiao", "Yang")])
+    plan = _plan(data, Metadata(authors=_NINE, pages="2-3"))
+    theirs = [_author("Xiao", "Yang"), _author("Chen", "Bihuan")]
+    fresh = {"key": "K", "version": 2, "data": _journal(list(theirs), pages="")}
+    out = augment._remerge(fresh, plan)["data"]
+    assert out["creators"] == theirs
+
+
+def _run(monkeypatch, tier, *, bbt=True, **over):
+    data = _journal([_author("Xiao", "Yang")], pages="")
+    cand = augment.Candidate(
+        key="K",
+        citekey="ck",
+        item_type="journalArticle",
+        title="",
+        doi="",
+        missing=["pages"],
+        malformed=[],
+        item={"key": "K", "version": 1, "data": data},
+    )
+    calls = {"bib": 0, "push": 0}
+
+    class Zot:
+        def key_info(self):
+            return {"access": {"user": {"write": True}}}
+
+        def update_item(self, item):
+            calls["push"] += 1
+
+    cfg = {
+        "library_id": "1",
+        "library_type": "user",
+        "api_key": "k",
+        "bbt_url": "http://x" if bbt else None,
+    }
+    monkeypatch.setattr(augment, "load_config", lambda: cfg)
+    monkeypatch.setattr(augment.zotero, "Zotero", lambda *a: Zot())
+    monkeypatch.setattr(augment, "collect", lambda cfg, zot: [cand])
+    monkeypatch.setattr(
+        augment.md,
+        "resolve",
+        lambda *a, **k: Resolution(Metadata(pages="1-9"), tier, "dblp 95"),
+    )
+
+    def fake_write_bib(plans, args):
+        calls["bib"] += 1
+        return 1
+
+    monkeypatch.setattr(augment, "_write_bib", fake_write_bib)
+    args = _args(select="K", yes=True, **over)
+    rc = augment.run_augment(args)
+    return rc, calls
+
+
+def test_bbt_mode_never_writes_refs_bib(monkeypatch) -> None:
+    _, calls = _run(monkeypatch, "high", bbt=True)
+    assert calls == {"bib": 0, "push": 1}
+    _, calls = _run(monkeypatch, "high", bbt=False)
+    assert calls == {"bib": 1, "push": 1}
+
+
+def test_yes_holds_back_low_tier_matches(monkeypatch) -> None:
+    _, calls = _run(monkeypatch, "low", bbt=False)
+    assert calls["push"] == 0

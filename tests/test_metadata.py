@@ -169,3 +169,47 @@ def test_resolve_no_match_returns_none() -> None:
         min_ratio=93,
     )
     assert res.tier == "none" and res.metadata is None
+
+
+def test_item_authors_reads_single_field_creators() -> None:
+    data = {
+        "title": "Foo bar baz",
+        "creators": [
+            {"creatorType": "author", "name": "Yang Xiao"},
+            {"creatorType": "author", "name": "Chen, Bihuan"},
+            {"creatorType": "author", "lastName": "et al."},
+        ],
+    }
+    assert md.item_authors(data) == [("Yang", "Xiao"), ("Bihuan", "Chen")]
+    cand = md.Metadata(title="Foo bar baz", authors=[("Yang", "Xiao")])
+    assert md.score(cand, data, None).author_ok
+
+
+_ARXIV_ERROR = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/api/errors#incorrect_id_format_for_2401.1234</id>
+    <title>Error</title>
+    <summary>incorrect id format for 2401.1234</summary>
+    <author><name>arXiv api core</name></author>
+  </entry>
+</feed>"""
+
+
+def test_arxiv_error_entry_is_not_a_match() -> None:
+    class Cache(FakeCache):
+        dropped: list[str] = []
+
+        def drop(self, url):
+            self.dropped.append(url)
+
+    cache = Cache({"export.arxiv.org": _ARXIV_ERROR})
+    assert md.arxiv_by_id("2401.1234", cache) is None
+    assert cache.dropped  # the error body is not kept in the cache
+    res = md.resolve(
+        {"title": "T", "url": "https://arxiv.org/abs/2401.1234", "date": ""},
+        sources=["arxiv"],
+        cache=cache,
+        min_ratio=93,
+    )
+    assert res.metadata is None

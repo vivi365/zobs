@@ -54,12 +54,14 @@ In scope:
   incomplete, with opt-out per entry and opt-in for complete ones).
 - Metadata resolution from Crossref, DataCite, DBLP, OpenAlex, arXiv.
 - Merge into the local `.bib` (fill blanks; never clobber good data by default).
+- Extending truncated author lists from the resolved record (decision 10).
 - Optional write-back to Zotero via `zot.update_item`.
 - A machine-readable mode so Claude drives the checkbox selection.
 
 Out of scope for v1 (noted in phasing):
 
-- Rewriting author lists / fixing name formatting (`--fix-authors`, later).
+- Reformatting author names that are already complete (capitalisation,
+  transliteration, particle handling). Only the length of the list is repaired.
 - Non-IEEE citation styles.
 - Creating new Zotero items or fetching PDFs.
 
@@ -90,6 +92,8 @@ options:
   --overwrite            replace existing non-empty fields too (default: fill blanks)
   --repair               treat obviously-malformed values (year="June") as blank
                          (default: on)
+  --no-fix-authors       keep a truncated author list instead of extending it
+                         (default: extending is on)
   --min-confidence 93    token_sort_ratio bar for entries without a usable DOI
   --sources LIST         title-search order (default: dblp,crossref,datacite,openalex,arxiv)
   --refresh              ignore the local API response cache
@@ -411,6 +415,7 @@ for completeness detection, `year_from_date`, matching thresholds, bib splice
 | 2 | Zotero write-back (`update_item`, 412 handling, write-access check). |
 | 3 | No-DOI resolution: DBLP + OpenAlex + DataCite + arXiv adapters, scoring, confidence tiers. |
 | 4 | Standalone interactive checklist; `/augment-bib` slash command / skill wrapping the `--json` → `AskUserQuestion` → `--select --yes` round-trip. |
+| 5 | Author-list repair (decision 10): `creators` written back, `et al.` truncation detected. |
 
 ## 10. Decisions (locked)
 
@@ -436,8 +441,37 @@ for completeness detection, `year_from_date`, matching thresholds, bib splice
    as empty and refilled. This is not `--overwrite`, well-formed existing values
    are still left alone.
 8. **Zotero write scope:** IEEE-required fields plus `DOI`, `ISSN`/`ISBN`,
-   `publisher`, and the arXiv id. Not abstract/URL/keywords in v1.
+   `publisher`, the arXiv id, and `creators` under decision 10. Not
+   abstract/URL/keywords in v1.
 9. **Per-entry selection only.** No per-field checkboxes.
+10. **Author-list repair is on by default** (`--no-fix-authors` opts out).
+    A Zotero item added by a browser button or a PDF drop often holds one
+    author of nine. The resolved record already carries the full list, it was
+    simply being scored against and discarded. The completeness model cannot
+    see the problem either: `creators` is checked for presence, not length, so
+    a truncated list reads as complete.
+
+    Writing the wrong authorship is worse than leaving a short list in place,
+    so replacement requires all of:
+
+    - tier `exact` or `high`. Never `low`: a fuzzy title match must not
+      restate who wrote a paper.
+    - strictly more authors than the item already holds.
+    - every surname already held appears among the resolved surnames. This is
+      what rejects a longer author list belonging to a different paper.
+    - the first-author surname matches. `high` already implies this via
+      `Match.author_ok`; `exact` (a DOI hit) does not check authors at all, so
+      the gate is applied here for both.
+
+    `--overwrite` on an `exact` hit relaxes the middle two, never the
+    first-author check. Non-author creators (editors, translators) are kept,
+    spliced around the new author block in their original relative position.
+
+    Detection is deliberately narrow: an existing creator whose name contains
+    `et al` marks `creators` malformed, which pulls the item into the default
+    incomplete pool. A merely short author list is not evidence of truncation,
+    so nothing is inferred from a count. Silently truncated but otherwise
+    complete entries are reached with `zobs augment --all`.
 
 ### Matching accuracy (decision 4 detail: the academic-standard bar)
 

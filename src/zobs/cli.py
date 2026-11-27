@@ -12,7 +12,7 @@ import argparse
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zobs",
-        description="Sync a Zotero selection and Obsidian notes into a research project.",
+        description="Sync a Zotero selection and paper notes into a research project.",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -71,6 +71,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-repair",
         action="store_true",
         help="keep malformed values such as year='June' instead of refilling them",
+    )
+    aug.add_argument(
+        "--no-fix-authors",
+        action="store_true",
+        help="keep truncated author lists instead of extending them from the source",
     )
     aug.add_argument(
         "--min-confidence",

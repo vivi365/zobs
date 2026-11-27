@@ -70,6 +70,13 @@ class ResponseCache:
         except OSError:
             pass
 
+    def drop(self, key: str) -> None:
+        """Forget a cached response (e.g. one that turned out to be an error)."""
+        try:
+            self._path(key).unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _fetch(self, url: str, accept: str, timeout: int) -> str | None:
         _throttle()
         req = urllib.request.Request(

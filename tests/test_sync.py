@@ -12,12 +12,6 @@ def test_slugify_basic() -> None:
     assert len(sync.slugify("a" * 200)) == 80
 
 
-def test_parse_frontmatter() -> None:
-    text = "---\nfoo: bar\nnum: 3\n---\nBody\n"
-    assert sync.parse_frontmatter(text) == {"foo": "bar", "num": 3}
-    assert sync.parse_frontmatter("No frontmatter") == {}
-
-
 def test_year_from_date() -> None:
     assert sync.year_from_date("2025") == "2025"
     assert sync.year_from_date("2025-06-19") == "2025"
@@ -40,17 +34,6 @@ def test_build_bib_entry_parses_year_from_messy_date() -> None:
         }
     }
     assert "year      = {2026}," in sync.build_bib_entry(item, "key2026")
-
-
-def test_scan_obsidian_notes_indexes_only_opted_in(tmp_path: Path) -> None:
-    notes = tmp_path / "notes"
-    notes.mkdir()
-    (notes / "in.md").write_text("---\ncitekey: Foo2020\nzotero_key: AB12CD34\n---\n")
-    (notes / "out.md").write_text("---\ncitekey: Bar2021\n---\n")
-
-    index = sync.scan_obsidian_notes(notes)
-
-    assert index == {"AB12CD34": (notes / "in.md", "Foo2020")}
 
 
 def test_load_config_rejects_blank_required(
@@ -490,3 +473,49 @@ def test_main_builds_a_group_client_without_a_user_id(
     sync.main()
 
     assert calls == [("987654", "group", "abc")]
+
+
+def test_main_sync_with_extra_note_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-Obsidian ZOBS_NOTES source links into its own folder."""
+    storage = tmp_path / "Zotero" / "storage" / "ATCHA001"
+    storage.mkdir(parents=True)
+    (storage / "a.pdf").write_text("pdf")
+
+    foam = tmp_path / "foam"
+    foam.mkdir()
+    (foam / "a.md").write_text("---\ncitekey: AuthorA2020\nzotero_key: AAAAAAAA\n---\n")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ZOTERO_USER_ID", "123")
+    monkeypatch.setenv("ZOTERO_API_KEY", "abc")
+    monkeypatch.setenv("ZOTERO_COLLECTION", "AAAAAAAA")
+    monkeypatch.setenv("ZOTERO_STORAGE", str(tmp_path / "Zotero" / "storage"))
+    monkeypatch.delenv("OBSIDIAN_NOTES", raising=False)
+    monkeypatch.setenv("ZOBS_NOTES", f"foam={foam}")
+    monkeypatch.setattr(
+        sync.zotero, "Zotero", _fake_zotero("AAAAAAAA", "Paper A", "ATCHA001")
+    )
+
+    sync.main()
+
+    notes_dir = tmp_path / "references" / "notes"
+    assert (notes_dir / "foam" / "AuthorA2020.md").is_symlink()
+    assert not (notes_dir / "obsidian").exists()
+    assert "@article{AuthorA2020" in (tmp_path / "references" / "refs.bib").read_text()
+
+
+def test_missing_notes_folder_aborts_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ZOTERO_USER_ID", "123")
+    monkeypatch.setenv("ZOTERO_API_KEY", "abc")
+    monkeypatch.setenv("ZOTERO_COLLECTION", "AAAAAAAA")
+    monkeypatch.setenv("OBSIDIAN_NOTES", str(tmp_path / "nope"))
+    monkeypatch.delenv("ZOBS_NOTES", raising=False)
+
+    with pytest.raises(SystemExit):
+        sync.main()
+    assert "obsidian notes not accessible" in capsys.readouterr().out

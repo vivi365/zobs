@@ -1,7 +1,7 @@
 [project]
 name = "zobs"
 version = "0.1.0"
-description = "Sync Zotero collections and Obsidian notes into a research project"
+description = "Sync Zotero collections and paper notes (Obsidian and others) into a research project"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

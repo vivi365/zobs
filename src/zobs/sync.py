@@ -1,9 +1,9 @@
 """
-zobs — Zotero + Obsidian sync for research projects.
+zobs — Zotero + notes sync for research projects.
 
 Syncs PDFs and a .bib file from a Zotero collection, and links matching
-Obsidian notes into references/notes/ using the Better BibTeX cite key
-stored in each note's frontmatter.
+paper notes (Obsidian or any other configured note source, see notes.py)
+into references/notes/ using the cite key each note carries.
 
 Configuration (via .env in the project root):
     ZOTERO_USER_ID    — numeric Zotero user ID (library type user)
@@ -16,6 +16,7 @@ Configuration (via .env in the project root):
     ZOTERO_STORAGE    — path to Zotero storage dir (default: ~/Zotero/storage)
     ZOTERO_BBT_URL    — Better BibTeX local export URL (optional)
     OBSIDIAN_NOTES    — path to Obsidian paper-summaries folder (optional)
+    ZOBS_NOTES        — further note sources, name=path;... (optional)
 """
 
 import os
@@ -23,11 +24,12 @@ import re
 import sys
 import urllib.error
 import urllib.request
-import yaml
 from pathlib import Path
 from dotenv import load_dotenv
 from pyzotero import zotero, errors as zotero_errors
 
+from zobs import notes
+from zobs.notes import Hit, NoteSourceError
 from zobs.selector import SelectorError, ZoteroClient, _is_missing, parse_selector
 
 # Config
@@ -69,8 +71,14 @@ def load_config() -> dict:
         print("        Copy .env.example to .env and fill in your credentials.")
         sys.exit(1)
 
-    obsidian_raw = os.environ.get("OBSIDIAN_NOTES")
-    obsidian_raw = obsidian_raw.strip() if obsidian_raw else None
+    try:
+        note_sources = notes.parse_sources(
+            os.environ.get("ZOBS_NOTES"), os.environ.get("OBSIDIAN_NOTES")
+        )
+    except NoteSourceError as e:
+        print(f"[error] {e}")
+        sys.exit(1)
+
     bbt_url_raw = os.environ.get("ZOTERO_BBT_URL")
     bbt_url_raw = bbt_url_raw.strip() if bbt_url_raw else None
     return {
@@ -81,7 +89,7 @@ def load_config() -> dict:
         "storage": Path(
             os.environ.get("ZOTERO_STORAGE", Path.home() / "Zotero" / "storage")
         ),
-        "obsidian": Path(obsidian_raw) if obsidian_raw else None,
+        "notes": note_sources,
         "bbt_url": bbt_url_raw,
     }
 
@@ -96,58 +104,6 @@ def slugify(title: str) -> str:
         .strip()
         .replace(" ", "_")[:80]
     )
-
-
-def parse_frontmatter(text: str) -> dict:
-    """Parse YAML frontmatter from a markdown file."""
-    if not text.startswith("---"):
-        return {}
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return {}
-    return yaml.safe_load(parts[1]) or {}
-
-
-def scan_obsidian_notes(notes_root: Path) -> dict[str, tuple[Path, str]]:
-    """
-    Scan all .md files under notes_root and return a map:
-        zotero_key -> (note_path, cite_key)
-
-    Only indexes notes that have both a citekey and a zotero_key in
-    frontmatter — the user explicitly opts a note in by adding zotero_key.
-    Aborts if the path is inaccessible to prevent bib corruption.
-    """
-    if not notes_root.exists():
-        print(f"[error] OBSIDIAN_NOTES not accessible: {notes_root}")
-        print(
-            "        Grant Full Disk Access to Terminal in System Settings → Privacy & Security."
-        )
-        sys.exit(1)
-
-    index: dict[str, tuple[Path, str]] = {}
-    skipped = 0
-
-    for note in notes_root.rglob("*.md"):
-        try:
-            text = note.read_text(encoding="utf-8")
-        except OSError:
-            skipped += 1
-            continue
-
-        try:
-            fm = parse_frontmatter(text)
-        except yaml.YAMLError:
-            print(f"  [warn] invalid frontmatter, skipped: {note}")
-            continue
-        cite_key = fm.get("citekey")
-        zotero_key = fm.get("zotero_key")
-        if cite_key and zotero_key:
-            index[str(zotero_key)] = (note, str(cite_key))
-
-    if skipped:
-        print(f"  [warn] {skipped} notes unreadable (permissions?)")
-
-    return index
 
 
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
@@ -296,6 +252,26 @@ def generate_bib(entries: list[tuple[dict, str]]) -> str:
     return "\n".join(build_bib_entry(item, cite_key) for item, cite_key in entries)
 
 
+def cite_key_for(data: dict, zotero_key: str, note_index: dict[str, Hit]) -> str:
+    """The citekey zobs uses for an item: its note's, else Zotero's own."""
+    hit = note_index.get(zotero_key)
+    return hit.note.citekey if hit else citation_key_from_item(data, zotero_key)
+
+
+def load_note_index(sources: list) -> dict[str, Hit]:
+    """Index every configured note source, or exit on an unreadable one."""
+    if not sources:
+        return {}
+    print("Scanning notes (" + ", ".join(s.name for s in sources) + ")...")
+    try:
+        index = notes.index_all(sources)
+    except NoteSourceError as e:
+        print(f"[error] {e}")
+        sys.exit(1)
+    print(f"  Found {len(index)} notes with zotero_key.\n")
+    return index
+
+
 def citation_key_from_item(data: dict, zotero_key: str) -> str:
     """Prefer Better BibTeX citation key when present; fallback to Zotero key."""
     cite_key = data.get("citationKey")
@@ -324,15 +300,12 @@ def main() -> None:
 
     papers_dir.mkdir(parents=True, exist_ok=True)
     notes_dir.mkdir(parents=True, exist_ok=True)
-    obsidian_dir = notes_dir / "obsidian"
 
-    # Obsidian index
-    obsidian_index: dict[str, tuple[Path, str]] = {}
-    if cfg["obsidian"]:
-        obsidian_dir.mkdir(parents=True, exist_ok=True)
-        print("Scanning Obsidian notes...")
-        obsidian_index = scan_obsidian_notes(cfg["obsidian"])
-        print(f"  Found {len(obsidian_index)} notes with zotero_key.\n")
+    # Note sources (Obsidian, ...)
+    sources = cfg["notes"]
+    note_index = load_note_index(sources)
+    for source in sources:
+        (notes_dir / source.name).mkdir(parents=True, exist_ok=True)
 
     # Zotero sync
     zot: ZoteroClient = zotero.Zotero(
@@ -356,17 +329,17 @@ def main() -> None:
     notes_linked, notes_unlinked, notes_missing = 0, 0, 0
     expected_pdfs: set[str] = set()
     expected_zotero_notes: set[str] = set()
-    selection_obsidian_targets: set[Path] = set()
+    linked_notes: dict[str, set[Path]] = {s.name: set() for s in sources}
 
     for item in items:
         data = item["data"]
         title = data.get("title", "untitled")
         zotero_key = data.get("key")
 
-        note_path, note_cite_key = obsidian_index.get(zotero_key, (None, None))
-        cite_key = note_cite_key or citation_key_from_item(data, zotero_key)
-        if note_path:
-            selection_obsidian_targets.add(note_path.resolve())
+        hit = note_index.get(zotero_key)
+        cite_key = cite_key_for(data, zotero_key, note_index)
+        if hit:
+            linked_notes[hit.source].add(hit.note.path.resolve())
 
         slug_title = slugify(title)
         dest = papers_dir / f"{cite_key}_{slug_title}.pdf"
@@ -412,14 +385,13 @@ def main() -> None:
                 print(f"  [skip] not local yet: {title[:60]}")
                 skipped += 1
 
-        # Note
-        note_dest = obsidian_dir / f"{cite_key}.md"
-        if note_dest.exists() or note_dest.is_symlink():
-            pass  # already linked
-        elif note_path:
-            note_dest.symlink_to(note_path)
-            print(f"  [note] {cite_key}.md (obsidian)")
-            notes_linked += 1
+        # Note: from a note source, else the Zotero item's own child note
+        if hit:
+            note_dest = notes_dir / hit.source / f"{cite_key}.md"
+            if not (note_dest.exists() or note_dest.is_symlink()):
+                note_dest.symlink_to(hit.note.path)
+                print(f"  [note] {cite_key}.md ({hit.source})")
+                notes_linked += 1
         else:
             # Fallback: note written directly on the Zotero item
             child_notes = [
@@ -454,12 +426,12 @@ def main() -> None:
                 print(f"  [unlink] {f.name} (not in selection)")
                 notes_unlinked += 1
 
-    # Remove Obsidian symlinks not belonging to the current selection
-    if cfg["obsidian"]:
-        for link in obsidian_dir.iterdir():
+    # Remove note symlinks not belonging to the current selection
+    for source in sources:
+        for link in (notes_dir / source.name).iterdir():
             if not link.is_symlink():
                 continue
-            if not link.exists() or link.resolve() not in selection_obsidian_targets:
+            if not link.exists() or link.resolve() not in linked_notes[source.name]:
                 link.unlink()
                 print(f"  [unlink] {link.name} (not in selection)")
                 notes_unlinked += 1

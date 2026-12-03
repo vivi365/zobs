@@ -1,7 +1,7 @@
 [project]
 name = "zobs"
 version = "0.1.0"
-description = "Sync Zotero collections and Obsidian notes into a research project"
+description = "Sync Zotero collections and paper notes (Obsidian and others) into a research project"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -9,6 +9,8 @@ dependencies = [
     "python-dotenv>=1.0",
     "pyzotero>=1.10",
     "pyyaml>=6.0",
+    "rapidfuzz>=3.0",
+    "questionary>=2.0",
 ]
 
 [project.optional-dependencies]
@@ -27,7 +29,7 @@ line-length = 88
 testpaths = ["tests"]
 
 [project.scripts]
-zobs = "zobs.sync:main"
+zobs = "zobs.cli:main"
 
 [build-system]
 requires = ["hatchling"]

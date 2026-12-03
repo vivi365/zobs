@@ -685,7 +685,7 @@ def run_discover(args) -> int:
         return show_last(Path.cwd() / LAST_FILE, args)
 
     cfg = load_config()
-    zot = zotero.Zotero(cfg["user_id"], "user", cfg["api_key"])
+    zot = zotero.Zotero(cfg["library_id"], cfg["library_type"], cfg["api_key"])
     try:
         cands = collect(cfg, zot)
     except (ValueError, RuntimeError, zotero_errors.HTTPError) as e:

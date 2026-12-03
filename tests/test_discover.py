@@ -565,9 +565,14 @@ def test_zotero_doi_link_is_normalised_before_lookup() -> None:
 def test_json_runs_do_not_renumber_the_saved_list(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        discover, "load_config", lambda: {"user_id": "1", "api_key": "k"}
+        discover,
+        "load_config",
+        lambda: {"library_id": "9", "library_type": "group", "api_key": "k"},
     )
-    monkeypatch.setattr(discover.zotero, "Zotero", lambda *a: object())
+    clients = []
+    monkeypatch.setattr(
+        discover.zotero, "Zotero", lambda *a: clients.append(a) or object()
+    )
     cand = type(
         "C",
         (),
@@ -586,6 +591,8 @@ def test_json_runs_do_not_renumber_the_saved_list(tmp_path, monkeypatch) -> None
     assert not (tmp_path / discover.LAST_FILE).exists()
     discover.run_discover(_args())
     assert discover.load_last(tmp_path / discover.LAST_FILE) == []
+    # the library comes from the config, so group libraries work too
+    assert clients[0] == ("9", "group", "k")
 
 
 def test_last_keeps_et_al_without_a_first_author_name(tmp_path, capsys) -> None:

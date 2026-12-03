@@ -69,7 +69,7 @@ Default output:
 
 ```
 Reading the reference lists of 61 papers...
-Resolved 54/61 selection items; 48 had reference data (1904 references read).
+Resolved 54/61 selection items; 48 distinct papers had reference data (1904 references read).
 
 25 papers cited by at least 2 of your papers but not in your collection:
 
@@ -220,7 +220,7 @@ one of the things the fetch returns.
 **Coverage is reported on every run**, before the results:
 
 ```
-Resolved 54/61 selection items; 48 had reference data (1904 references read).
+Resolved 54/61 selection items; 48 distinct papers had reference data (1904 references read).
 ```
 
 Two numbers, because they fail independently: an item can resolve to an OpenAlex
@@ -232,10 +232,17 @@ often a statement about the data rather than about the user's reading. Printing
 incomplete, the empty-result message says so explicitly rather than implying the
 collection is complete.
 
-Known limitation, not currently surfaced: OpenAlex silently returns nothing for
-ids that have been merged or withdrawn, so a batch of 46 ids may come back with
-38 works. Those candidates are dropped, because there is no metadata to display.
-Observed loss is roughly 10 to 20 percent of referenced ids.
+Merged ids: the batch filter silently returns nothing for ids that have been
+merged into another work or withdrawn, so a batch of 46 ids may come back with
+38 works (roughly 10 to 20 percent of referenced ids). Each miss is then looked
+up on its own through `/works/<id>`, which follows a merge to the surviving
+work. The candidate is ranked under the surviving id, with the evidence of every
+id that landed there pooled into one row, and dropped if that work is already
+held or ignored. Ids that still return nothing were withdrawn and are skipped.
+These single lookups are capped at `MAX_MERGE_LOOKUPS` (100) per run; like
+everything else they are cached, so only the first run pays for them. Two ids
+for one work that each fall below `--min-count` on their own are not merged,
+since finding them would mean a lookup per referenced id.
 
 ## 7. Requests
 
@@ -282,12 +289,14 @@ run), plus 4 to 8 batched candidate requests.
 7. **`--ignore` appends and exits**, without running discovery. The feedback is
    immediate and unambiguous, and the follow-up `zobs discover` is nearly free
    off the cache. It takes row numbers (`3`, `1-25`, `2,5,7-9`) as well as keys.
-   Every run saves what it printed to
+   Every printed run saves what it showed to
    `references/.zobs-cache/discover-last.json` (the `--json` payload plus
    `minCount`), and `--last` reprints it without touching Zotero or the
-   network. A row number means that saved row, not whatever a fresh ranking
-   would put there. A number the last run did not show, or no saved list at all,
-   is an error. A rank spec is all digits, commas and dashes; a DOI always
+   network. `--json` runs do not save, so a script or agent cannot renumber
+   the list a person is about to ignore from. A row number means that saved
+   row, not whatever a fresh ranking would put there. A number the last run did
+   not show, a run that printed nothing, or no saved list at all, is an error,
+   and a range is checked before it is expanded. A rank spec is all digits, commas and dashes; a DOI always
    contains `/` and an OpenAlex id starts with `W`, so the two never collide.
 8. **Read-only in v1.** No Zotero writes, no `refs.bib` writes, no PDF fetching.
    The ignore file is the only thing discover creates.

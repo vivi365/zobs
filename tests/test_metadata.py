@@ -260,3 +260,13 @@ def test_from_openalex_unescapes_html_in_text() -> None:
     assert m.container_title == "IEEE Symposium on Security and Privacy (S&P)"
     assert m.publisher == "Institute of Electrical & Electronics"
     assert m.authors == [("Ana María", "Ruiz")]
+
+
+def test_clean_keeps_real_angle_brackets() -> None:
+    # regression: unescaping before stripping tags turned "x &lt; y and
+    # z &gt; w" into a fake tag and deleted the middle of the title
+    assert md._clean("Proving x &lt; y and z &gt; w") == "Proving x < y and z > w"
+    assert md._clean("Generic &lt;T&gt; bounds") == "Generic <T> bounds"
+    assert md._clean("<i>in vivo</i> &amp; more") == "in vivo & more"
+    assert md._clean("&lt;i&gt;in vitro&lt;/i&gt; tests") == "in vitro tests"
+    assert md._clean("H<sub>2</sub>O") == "H2O"

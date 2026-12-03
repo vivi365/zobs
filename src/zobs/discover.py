@@ -61,6 +61,10 @@ MIN_RATIO = 93.0
 # by raw count, so only the thinnest evidence is dropped.
 MAX_LOOKUPS = 400
 
+# Ids the batch lookup did not return (usually merged into another work) are
+# looked up one by one; cap that so a run with many stale ids stays fast.
+MAX_MERGE_LOOKUPS = 100
+
 
 # ── the collection side ─────────────────────────────────────────────────────
 
@@ -96,7 +100,9 @@ def resolve_work(data: dict, cache, min_ratio: float = MIN_RATIO) -> md.Metadata
     DOI, fall back to a title search and accept only the high tier; the low
     tier is never good enough here.
     """
-    doi = str(data.get("DOI") or "").strip().lower()
+    # Zotero's DOI field often holds a link or a "doi:" prefix; OpenAlex wants
+    # the bare DOI
+    doi = _norm_doi(data.get("DOI"))
     if doi:
         cand = md.openalex_by_doi(doi, cache)
         if cand and cand.openalex_id:
@@ -260,20 +266,46 @@ def rank(
     pool = pool[:MAX_LOOKUPS]
 
     records = {
-        m.openalex_id: m
+        m.openalex_id.lower(): m
         for m in md.openalex_by_ids([oid for oid, _ in pool], cache)
         if m.openalex_id
     }
 
-    out = []
+    # A reference list can point at an id OpenAlex has since merged into
+    # another work. The batch filter returns that work under its surviving id,
+    # so the old id finds nothing. Ask for each miss on its own (the single-work
+    # endpoint follows the merge) and remember where it landed.
+    canon: dict[str, str] = {}
+    single_lookups = 0
+    for oid, _ in pool:
+        key = oid.lower()
+        if key in records:
+            canon[key] = key
+            continue
+        if single_lookups >= MAX_MERGE_LOOKUPS:
+            continue
+        single_lookups += 1
+        m = md.openalex_by_id(oid, cache)
+        if m and m.openalex_id:  # else withdrawn: nothing to show
+            records.setdefault(m.openalex_id.lower(), m)
+            canon[key] = m.openalex_id.lower()
+
+    # Two ids for one work pool their evidence into one row.
+    merged: dict[str, set[str]] = {}
     for oid, cks in pool:
-        m = records.get(oid)
-        if m is None:  # merged or withdrawn id, nothing to show
+        target = canon.get(oid.lower())
+        if target:
+            merged.setdefault(target, set()).update(cks)
+
+    out = []
+    for key, cks in merged.items():
+        m = records[key]
+        if len(cks) < min_count or key in held_lower or key in ignore:
             continue
         doi = _norm_doi(m.doi)
         if doi and (doi in held_dois or doi in ignore):
             continue
-        out.append(Discovery(oid, sorted(cks), m))
+        out.append(Discovery(m.openalex_id, sorted(cks), m))
     out.sort(key=Discovery.sort_key)
     return out[:limit]
 
@@ -286,7 +318,10 @@ _KEY_PREFIXES = (
     "openalex.org/",
     "https://doi.org/",
     "http://doi.org/",
+    "https://dx.doi.org/",
+    "http://dx.doi.org/",
     "doi.org/",
+    "dx.doi.org/",
     "doi:",
 )
 
@@ -349,15 +384,26 @@ def is_rank_spec(raw: str) -> bool:
     return bool(_RANKS.match(str(raw).replace(" ", "")))
 
 
-def parse_ranks(spec: str) -> list[int]:
-    out: list[int] = []
+def rank_ranges(spec: str) -> list[tuple[int, int]]:
+    """'2,5,7-9' -> [(2, 2), (5, 5), (7, 9)], each pair low-high."""
+    out = []
     for part in spec.replace(" ", "").split(","):
         lo, _, hi = part.partition("-")
         a, b = int(lo), int(hi or lo)
-        if a > b:
-            a, b = b, a
-        out.extend(n for n in range(a, b + 1) if n not in out)
+        out.append((min(a, b), max(a, b)))
     return out
+
+
+def parse_ranks(spec: str, highest: int | None = None) -> list[int]:
+    """
+    Row numbers in order, each once. With ``highest``, a range is expanded no
+    further than that, so a typo like 1-100000 costs nothing.
+    """
+    ranks: dict[int, None] = {}
+    for a, b in rank_ranges(spec):
+        top = b if highest is None else min(b, highest)
+        ranks.update(dict.fromkeys(range(a, top + 1)))
+    return list(ranks)
 
 
 def save_last(path: Path, rows: list[Discovery], cov: Coverage, min_count: int) -> None:
@@ -377,13 +423,16 @@ def load_saved(path: Path) -> dict | list | None:
         return None
 
 
-def load_last(path: Path) -> list[dict]:
-    """The last run's rows as ``{rank, key, title}``, whichever format saved them."""
+def load_last(path: Path) -> list[dict] | None:
+    """
+    The last run's rows as ``{rank, key, title}``, whichever format saved
+    them. None when nothing was ever saved; [] when the last run printed none.
+    """
     data = load_saved(path)
     if isinstance(data, list):  # first format: the rows themselves
         return data
     if not isinstance(data, dict):
-        return []
+        return None
     return [
         {
             "rank": c["rank"],
@@ -401,10 +450,11 @@ def from_saved(data: dict) -> tuple[list[Discovery], Coverage, int]:
     for c in data.get("candidates", []):
         first = c.get("firstAuthor") or ""
         # only the first author's name and the author count are shown, so the
-        # rest of the list is placeholders that just carry the count
-        authors = [("", first)] + [("", "")] * max(
-            int(c.get("authorCount") or 1) - 1, 0
-        )
+        # list is placeholders that carry the count ("unknown author et al."
+        # must reprint as such, even with no first-author name)
+        count = int(c.get("authorCount") or (1 if first else 0))
+        authors = [("", first)] + [("", "")] * (count - 1) if count else []
+
         meta = md.Metadata(
             title=c.get("title") or "",
             container_title=c.get("venue"),
@@ -412,7 +462,7 @@ def from_saved(data: dict) -> tuple[list[Discovery], Coverage, int]:
             doi=c.get("doi"),
             openalex_id=c.get("openalexID"),
             cited_by_count=c.get("citedByGlobal"),
-            authors=authors if first else [],
+            authors=authors,
         )
         rows.append(
             Discovery(c.get("openalexID") or "", list(c.get("via") or []), meta)
@@ -429,35 +479,47 @@ def from_saved(data: dict) -> tuple[list[Discovery], Coverage, int]:
 
 
 def expand_ignore(
-    raws: list[str], last: list[dict], where: Path | None = None
+    raws: list[str], last: list[dict] | None, where: Path | None = None
 ) -> list[tuple[str, str]]:
     """
     ``--ignore`` arguments -> ``(key, title)`` pairs. Rank specs refer to the
-    list the last run printed; anything else is a DOI, OpenAlex id or link and
-    passes through with no title. Raises ValueError on a rank that run did not
-    show, so a typo never silently ignores the wrong paper.
+    list the last printed run showed; anything else is a DOI, OpenAlex id or
+    link and passes through with no title. Raises ValueError on a rank that
+    run did not show, so a typo never silently ignores the wrong paper.
     """
-    by_rank = {int(r["rank"]): r for r in last if "rank" in r and "key" in r}
+    by_rank = {int(r["rank"]): r for r in last or [] if "rank" in r and "key" in r}
     out: list[tuple[str, str]] = []
     for raw in raws:
         if not is_rank_spec(raw):
             out.append((raw, ""))
             continue
-        if not by_rank:
+        if last is None:
             looked = f" (looked for {where})" if where else ""
             raise ValueError(
                 f"no saved list to number from{looked}. Run `zobs discover` in "
                 "this project folder first; `--ignore 1-25` then refers to the "
                 "rows it printed"
             )
-        ranks = parse_ranks(raw)
-        missing = [n for n in ranks if n not in by_rank]
-        if missing:
+        if not by_rank:
             raise ValueError(
-                f"the last run showed rows 1-{max(by_rank)}; "
-                f"no row {', '.join(map(str, missing))}"
+                "the last `zobs discover` run printed no suggestions, so there "
+                "are no row numbers to ignore"
             )
-        out.extend((by_rank[n]["key"], by_rank[n].get("title", "")) for n in ranks)
+        highest = max(by_rank)
+        bad = [
+            f"{a}-{b}" if a != b else str(a)
+            for a, b in rank_ranges(raw)
+            if a < 1 or b > highest
+        ]
+        if bad:
+            raise ValueError(
+                f"the last run showed rows 1-{highest}; no row {', '.join(bad)}"
+            )
+        out.extend(
+            (by_rank[n]["key"], by_rank[n].get("title", ""))
+            for n in parse_ranks(raw, highest)
+            if n in by_rank
+        )
     return out
 
 
@@ -475,7 +537,7 @@ class Coverage:
     def line(self) -> str:
         return (
             f"Resolved {self.resolved}/{self.total} selection items; "
-            f"{self.with_refs} had reference data "
+            f"{self.with_refs} distinct papers had reference data "
             f"({self.references} references read)."
         )
 
@@ -643,7 +705,7 @@ def run_discover(args) -> int:
     cov = Coverage(
         total=len(held),
         resolved=sum(1 for h in held if h.resolved),
-        with_refs=sum(1 for h in held if h.has_refs),
+        with_refs=sum(1 for h in unique if h.has_refs),
         references=sum(len(h.referenced_works) for h in unique),
         duplicates=duplicates,
     )
@@ -658,10 +720,12 @@ def run_discover(args) -> int:
         limit=args.limit,
     )
 
-    save_last(Path.cwd() / LAST_FILE, rows, cov, args.min_count)
     if args.as_json:
+        # scripts and agents use --json; their runs must not renumber the list
+        # a person is about to `--ignore` from
         print(as_json(rows, cov))
     else:
+        save_last(Path.cwd() / LAST_FILE, rows, cov, args.min_count)
         render(rows, cov, args)
     return 0
 

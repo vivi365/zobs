@@ -202,8 +202,9 @@ def test_metadata_fetch_is_batched_fifty_ids_at_a_time() -> None:
     ids = [f"W{i}" for i in range(1, 61)]
     cache = FakeCache({"openalex_id:": {"results": []}})
     _rank({i: {"a", "b"} for i in ids}, cache)
-    assert len(cache.urls) == 2
-    first, second = (u.split("openalex_id:")[1].split("&")[0] for u in cache.urls)
+    batch = [u for u in cache.urls if "openalex_id:" in u]
+    assert len(batch) == 2
+    first, second = (u.split("openalex_id:")[1].split("&")[0] for u in batch)
     assert len(first.split("|")) == 50
     assert len(second.split("|")) == 10
 
@@ -262,7 +263,7 @@ def test_render_names_the_citing_papers(capsys) -> None:
     cov = discover.Coverage(total=61, resolved=54, with_refs=48, references=1900)
     discover.render([row], cov, _args())
     out = capsys.readouterr().out
-    assert "Resolved 54/61 selection items; 48 had reference data" in out
+    assert "Resolved 54/61 selection items; 48 distinct papers had reference" in out
     # the suggestion leads, untruncated, with a link that opens it
     assert "   1. A Niche Workshop Paper" in out
     assert "Woo 2019 · WOOT" in out
@@ -394,10 +395,22 @@ def test_expand_ignore_maps_rows_to_what_was_printed(tmp_path) -> None:
 
 def test_expand_ignore_refuses_rows_it_did_not_show(tmp_path) -> None:
     last = discover.load_last(_saved(tmp_path))
-    with pytest.raises(ValueError, match="no row 4"):
+    with pytest.raises(ValueError, match="no row 2-4"):
         discover.expand_ignore(["2-4"], last)
     with pytest.raises(ValueError, match="no saved list to number from"):
+        discover.expand_ignore(["1"], None)
+    with pytest.raises(ValueError, match="printed no suggestions"):
         discover.expand_ignore(["1"], [])
+
+
+def test_huge_range_fails_fast_instead_of_hanging(tmp_path) -> None:
+    # regression: parse_ranks deduplicated with a list scan, so 1-100000 was
+    # ~5e9 operations before the range check ever ran
+    last = discover.load_last(_saved(tmp_path))
+    with pytest.raises(ValueError, match="showed rows 1-3; no row 1-100000"):
+        discover.expand_ignore(["1-100000"], last)
+    assert discover.parse_ranks("1-100000", highest=3) == [1, 2, 3]
+    assert discover.parse_ranks("3,1-2,2") == [3, 1, 2]
 
 
 def test_ignore_by_rank_end_to_end(tmp_path, monkeypatch, capsys) -> None:
@@ -500,3 +513,102 @@ def test_first_format_saved_list_still_works(tmp_path, monkeypatch, capsys) -> N
     assert "1. Old  10.1/old" in capsys.readouterr().out
     assert discover.run_discover(_args(ignore=["1"])) == 0
     assert discover.load_ignore(tmp_path / discover.IGNORE_FILE) == {"10.1/old"}
+
+
+# ── merged OpenAlex ids ─────────────────────────────────────────────────────
+
+
+def test_merged_id_is_followed_and_its_evidence_pooled() -> None:
+    # W111 was merged into W222: the batch returns it as W222, the single-work
+    # endpoint redirects W111 there too. Both ids' citers count for one row.
+    merged = _work("W222", "A Merged Paper", cited=50, doi="10.1/merged")
+    cache = FakeCache(
+        {
+            "openalex_id:": {"results": [merged]},
+            "/works/W111": merged,
+        }
+    )
+    rows = _rank({"W111": {"a", "b"}, "W222": {"b", "c"}}, cache)
+    assert [r.openalex_id for r in rows] == ["W222"]
+    assert rows[0].citekeys == ["a", "b", "c"]
+
+
+def test_merge_into_a_held_or_ignored_work_is_dropped() -> None:
+    merged = _work("W222", "Held Already", cited=5, doi="10.1/held")
+    cache = FakeCache({"openalex_id:": {"results": []}, "/works/W111": merged})
+    assert _rank({"W111": {"a", "b"}}, cache, held_ids={"W222"}) == []
+    assert _rank({"W111": {"a", "b"}}, cache, ignore={"w222"}) == []
+
+
+def test_withdrawn_id_is_skipped_quietly() -> None:
+    cache = FakeCache({"openalex_id:": {"results": []}})
+    assert _rank({"W111": {"a", "b"}}, cache) == []
+
+
+def test_single_lookups_are_capped() -> None:
+    cache = FakeCache({"openalex_id:": {"results": []}})
+    _rank({f"W{i}": {"a", "b"} for i in range(1, 200)}, cache)
+    single = [u for u in cache.urls if "openalex_id:" not in u]
+    assert len(single) == discover.MAX_MERGE_LOOKUPS
+
+
+def test_zotero_doi_link_is_normalised_before_lookup() -> None:
+    cache = FakeCache({"/works/doi:": _work("W1", "T", doi="10.1/x")})
+    data = {"title": "T", "DOI": "https://doi.org/10.1/X", "creators": []}
+    assert discover.resolve_work(data, cache).openalex_id == "W1"
+    assert cache.urls == ["https://api.openalex.org/works/doi:10.1%2Fx"]
+
+
+# ── review fixes: saved list, --last byline, coverage ───────────────────────
+
+
+def test_json_runs_do_not_renumber_the_saved_list(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        discover, "load_config", lambda: {"user_id": "1", "api_key": "k"}
+    )
+    monkeypatch.setattr(discover.zotero, "Zotero", lambda *a: object())
+    cand = type(
+        "C",
+        (),
+        {
+            "citekey": "a",
+            "key": "K",
+            "title": "T",
+            "doi": "",
+            "item": {"data": {"title": "T"}},
+        },
+    )()
+    monkeypatch.setattr(discover, "collect", lambda cfg, zot: [cand])
+    monkeypatch.setattr(discover, "resolve_selection", lambda c, cache, quiet=False: [])
+
+    discover.run_discover(_args(as_json=True))
+    assert not (tmp_path / discover.LAST_FILE).exists()
+    discover.run_discover(_args())
+    assert discover.load_last(tmp_path / discover.LAST_FILE) == []
+
+
+def test_last_keeps_et_al_without_a_first_author_name(tmp_path, capsys) -> None:
+    row = discover.Discovery(
+        "W1", ["a", "b"], Metadata(title="T", year=2020, authors=[("", "")] * 5)
+    )
+    cov = discover.Coverage(total=1, resolved=1, with_refs=1, references=1)
+    discover.render([row], cov, _args())
+    original = capsys.readouterr().out
+    assert "unknown author et al. 2020" in original
+
+    path = tmp_path / "last.json"
+    discover.save_last(path, [row], cov, 2)
+    rows, cov2, _ = discover.from_saved(discover.load_saved(path))
+    discover.render(rows, cov2, _args())
+    assert capsys.readouterr().out == original
+
+
+def test_coverage_counts_duplicates_once() -> None:
+    held = [
+        discover.Held("liStudy2017", "K1", "S", "", "W1", ["W7"]),
+        discover.Held("liStudy2017a", "K2", "S", "", "W1", ["W7"]),
+        discover.Held("beta", "K3", "B", "", "W2", ["W7"]),
+    ]
+    unique, _ = discover.dedupe(held)
+    assert sum(1 for h in unique if h.has_refs) == 2

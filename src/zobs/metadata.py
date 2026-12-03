@@ -387,17 +387,26 @@ def openalex_id(value: str | None) -> str | None:
 
 
 _TAG = re.compile(r"<[^>]+>")
+# inline formatting a title may carry *escaped* ("&lt;i&gt;in vivo&lt;/i&gt;");
+# only these are removed after unescaping, so a real "<" in "x < y" survives
+_FORMAT_TAG = re.compile(
+    r"</?(?:i|b|em|strong|u|tt|sub|sup|scp|span|mml:[a-z]+)(?:\s[^<>]*)?/?>",
+    re.IGNORECASE,
+)
 
 
 def _clean(value) -> str | None:
     """
     OpenAlex text as a person would write it. Venue and title strings come
     HTML-escaped ("Security and Privacy (S&amp;P)") and titles sometimes
-    carry markup ("<i>in vivo</i>"); unescape, drop tags, collapse spaces.
+    carry markup ("<i>in vivo</i>"). Drop raw tags first, then unescape, then
+    drop known formatting tags that were themselves escaped. Unescaping first
+    would turn "x &lt; y and z &gt; w" into a fake tag and delete the middle.
     """
     if value is None:
         return None
-    text = " ".join(_TAG.sub("", html.unescape(str(value))).split())
+    text = _FORMAT_TAG.sub("", html.unescape(_TAG.sub("", str(value))))
+    text = " ".join(text.split())
     return text or None
 
 
@@ -545,6 +554,18 @@ OPENALEX_BATCH = 50
 
 def _chunks(seq: list[str], size: int) -> list[list[str]]:
     return [seq[i : i + size] for i in range(0, len(seq), size)]
+
+
+def openalex_by_id(work_id: str, cache: ResponseCache) -> Metadata | None:
+    """
+    One work by OpenAlex id. A merged id redirects to the surviving work, so
+    the returned ``openalex_id`` can differ from the one asked for.
+    """
+    wid = openalex_id(work_id)
+    if not wid:
+        return None
+    data = cache.fetch_json(f"https://api.openalex.org/works/{wid}")
+    return _from_openalex(data) if data and data.get("id") else None
 
 
 def openalex_by_ids(ids: list[str], cache: ResponseCache) -> list[Metadata]:

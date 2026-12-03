@@ -141,7 +141,7 @@ uv run zobs discover --json           # same results as JSON, for scripts / agen
 Output looks like this:
 
 ```
-Resolved 54/61 selection items; 48 had reference data (1904 references read).
+Resolved 54/61 selection items; 48 distinct papers had reference data (1904 references read).
 
 25 papers cited by at least 2 of your papers but not in your collection:
 
